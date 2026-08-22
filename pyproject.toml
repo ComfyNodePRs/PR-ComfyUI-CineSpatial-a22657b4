@@ -1,0 +1,22 @@
+[project]
+name = "cinespatial"
+version = "0.1.0"
+description = "Headless ComfyUI worker nodes for CineSpatial cinematic 5.1 analysis"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = []
+classifiers = [
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Repository = "https://github.com/Vighneshjs/ComfyUI-CineSpatial"
+Documentation = "https://github.com/Vighneshjs/ComfyUI-CineSpatial/blob/main/README.md"
+"Bug Tracker" = "https://github.com/Vighneshjs/ComfyUI-CineSpatial/issues"
+
+[tool.comfy]
+PublisherId = "vighneshjs"
+DisplayName = "ComfyUI-CineSpatial"
+
