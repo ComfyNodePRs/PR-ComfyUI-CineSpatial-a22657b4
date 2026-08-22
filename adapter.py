@@ -9,6 +9,7 @@ interpreter.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ OPERATION_COMMANDS = {
     "transcribe_align_dialogue": "CINESPATIAL_WHISPER_COMMAND",
     "detect_active_speaker": "CINESPATIAL_TALKNET_COMMAND",
     "classify_audio_events": "CINESPATIAL_BEATS_COMMAND",
+    "ground_visual_sources": "CINESPATIAL_VISUAL_COMMAND",
     "query_separate_event": "CINESPATIAL_AUDIOSEP_COMMAND",
 }
 MODEL_PATTERNS = {
@@ -33,6 +35,26 @@ MODEL_PATTERNS = {
     "talknet": ("talknet", "pretrain_talk"),
     "beats": ("beats_iter", "beats"),
     "audiosep": ("audiosep",),
+    "grounding_dino": ("groundingdino", "grounding-dino"),
+    "sam": ("sam2.1", "sam2", "hiera_small"),
+}
+REQUIRED_ARTIFACT_ROLES = {
+    "separate_soundtrack": {"dialogue", "music", "effects", "separation_provenance"},
+    "transcribe_align_dialogue": {"dialogue_alignment"},
+    "detect_active_speaker": {"dialogue_alignment", "active_speaker_evidence"},
+    "classify_audio_events": {"effects_evidence"},
+    "ground_visual_sources": {"visual_evidence"},
+    "query_separate_event": {"isolated_event", "parent_residual", "isolation_report"},
+}
+REQUIRED_PAYLOAD_FIELDS = {
+    "separate_soundtrack": {"source_audio_path", "output_directory"},
+    "transcribe_align_dialogue": {"dialogue_audio_path", "output_directory"},
+    "detect_active_speaker": {"video_path", "dialogue_artifact_json", "output_directory"},
+    "classify_audio_events": {"effects_audio_path", "output_directory"},
+    "ground_visual_sources": {"video_path", "source_queries_json", "output_directory"},
+    "query_separate_event": {
+        "effects_audio_path", "query", "start_seconds", "end_seconds", "output_directory",
+    },
 }
 
 
@@ -70,7 +92,65 @@ def _validate_request(value: Any) -> dict[str, Any]:
         raise ValueError(f"unsupported CineSpatial operation: {operation!r}")
     if not isinstance(value.get("payload"), dict):
         raise ValueError("request payload must be an object")
+    payload = value["payload"]
+    missing = REQUIRED_PAYLOAD_FIELDS[operation] - payload.keys()
+    if missing:
+        raise ValueError(f"{operation} payload is missing required fields: {sorted(missing)}")
+    output_root = Path(str(payload["output_directory"])).expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+    if operation == "query_separate_event":
+        start = float(payload["start_seconds"])
+        end = float(payload["end_seconds"])
+        if start < 0 or end <= start:
+            raise ValueError("query isolation requires 0 <= start_seconds < end_seconds")
     return value
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _validate_response(
+    operation: str, response: Any, output_directory: Path
+) -> dict[str, Any]:
+    if not isinstance(response, dict) or response.get("schema_version") != SCHEMA_VERSION:
+        raise RuntimeError(f"{operation} runner returned an invalid schema version")
+    if response.get("operation") not in (None, operation):
+        raise RuntimeError(f"{operation} runner returned a response for another operation")
+    artifacts = response.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise RuntimeError(f"{operation} runner returned no artifact list")
+    by_role: dict[str, dict[str, Any]] = {}
+    root = output_directory.resolve()
+    for item in artifacts:
+        if not isinstance(item, dict) or not isinstance(item.get("role"), str):
+            raise RuntimeError(f"{operation} runner returned an invalid artifact record")
+        role = item["role"]
+        if role in by_role:
+            raise RuntimeError(f"{operation} runner returned duplicate artifact role: {role}")
+        path = Path(str(item.get("path", ""))).expanduser().resolve()
+        if root != path and root not in path.parents:
+            raise RuntimeError(f"{operation} runner artifact escapes its output directory")
+        if not path.is_file() or path.stat().st_size <= 0:
+            raise RuntimeError(f"{operation} runner artifact is missing or empty: {role}")
+        digest = _sha256(path)
+        declared = item.get("sha256")
+        if declared is not None and declared != digest:
+            raise RuntimeError(f"{operation} runner artifact hash mismatch: {role}")
+        item["path"] = str(path)
+        item["sha256"] = digest
+        item["size_bytes"] = path.stat().st_size
+        by_role[role] = item
+    missing = REQUIRED_ARTIFACT_ROLES[operation] - by_role.keys()
+    if missing:
+        raise RuntimeError(f"{operation} runner omitted required artifacts: {sorted(missing)}")
+    response["operation"] = operation
+    response["artifacts"] = [by_role[role] for role in sorted(by_role)]
+    return response
 
 
 def _run_operation(request: dict[str, Any]) -> dict[str, Any]:
@@ -97,16 +177,16 @@ def _run_operation(request: dict[str, Any]) -> dict[str, Any]:
         if not response_path.is_file():
             raise RuntimeError(f"{operation} runner did not create response.json")
         response = json.loads(response_path.read_text(encoding="utf-8"))
-    if not isinstance(response, dict) or response.get("schema_version") != SCHEMA_VERSION:
-        raise RuntimeError(f"{operation} runner returned an invalid schema version")
-    if response.get("operation") not in (None, operation):
-        raise RuntimeError(f"{operation} runner returned a response for another operation")
-    response["operation"] = operation
+        response = _validate_response(
+            operation, response, Path(str(request["payload"]["output_directory"]))
+        )
     response.setdefault("runtime", {})
     response["runtime"].update({
         "dispatcher": "ComfyUI-CineSpatial",
         "configured_by": variable,
-        "models": discover_models(),
+        "models_present": {
+            name: bool(path) for name, path in discover_models().items()
+        },
     })
     return response
 

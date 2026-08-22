@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import uuid
 from typing import Any
 
 
@@ -75,6 +76,81 @@ def _run_adapter(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         return response
 
 
+def _worker_output_directory(operation: str) -> tuple[Path, Path]:
+    try:
+        import folder_paths
+        root = Path(folder_paths.get_output_directory()).resolve()
+    except ImportError:
+        root = Path(tempfile.gettempdir()).resolve() / "cinespatial-worker-output"
+    destination = root / "cinespatial" / operation / uuid.uuid4().hex
+    destination.mkdir(parents=True, exist_ok=False)
+    return root, destination
+
+
+def _publish_artifact_references(
+    response: dict[str, Any], output_root: Path, operation_directory: Path
+) -> dict[str, Any]:
+    published = []
+    for item in response.get("artifacts", []):
+        path = Path(str(item.get("path", ""))).resolve()
+        if operation_directory != path and operation_directory not in path.parents:
+            raise RuntimeError("CineSpatial runner returned an artifact outside its operation directory")
+        relative_parent = path.parent.relative_to(output_root)
+        public = {key: value for key, value in item.items() if key != "path"}
+        public["worker_ref"] = {
+            "filename": path.name,
+            "subfolder": relative_parent.as_posix(),
+            "type": "output",
+        }
+        published.append(public)
+    response["artifacts"] = published
+    return response
+
+
+def _resolve_worker_input(value: str) -> str:
+    """Resolve an uploaded ComfyUI input name without requiring a server path."""
+    path = Path(value)
+    if path.is_absolute():
+        return str(path)
+    try:
+        import folder_paths
+    except ImportError:
+        return value
+    input_root = Path(folder_paths.get_input_directory()).resolve()
+    resolved = (input_root / path).resolve()
+    if input_root != resolved and input_root not in resolved.parents:
+        raise ValueError("CineSpatial worker input escapes the ComfyUI input directory")
+    if not resolved.is_file():
+        raise FileNotFoundError(resolved)
+    return str(resolved)
+
+
+def runtime_health_report() -> dict[str, Any]:
+    """Return lightweight runner/model readiness without loading any model."""
+    models = {
+        "bandit": _find_model(("bandit", "checkpoint-multi")),
+        "whisper": _find_model(("whisper", "large-v3-turbo")),
+        "talknet": _find_model(("talknet", "pretrain_talk")),
+        "beats": _find_model(("beats_iter", "beats")),
+        "audiosep": _find_model(("audiosep",)),
+        "grounding_dino": _find_model(("groundingdino", "grounding-dino")),
+        "sam": _find_model(("sam2.1", "sam2", "hiera_small")),
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "adapter_configured": bool(os.environ.get("CINESPATIAL_ADAPTER_COMMAND", "").strip()),
+        "operation_runners": {
+            "separate_soundtrack": bool(os.environ.get("CINESPATIAL_BANDIT_COMMAND", "").strip()),
+            "transcribe_align_dialogue": bool(os.environ.get("CINESPATIAL_WHISPER_COMMAND", "").strip()),
+            "detect_active_speaker": bool(os.environ.get("CINESPATIAL_TALKNET_COMMAND", "").strip()),
+            "classify_audio_events": bool(os.environ.get("CINESPATIAL_BEATS_COMMAND", "").strip()),
+            "ground_visual_sources": bool(os.environ.get("CINESPATIAL_VISUAL_COMMAND", "").strip()),
+            "query_separate_event": bool(os.environ.get("CINESPATIAL_AUDIOSEP_COMMAND", "").strip()),
+        },
+        "models": models,
+    }
+
+
 class CineSpatialWorkerHealth:
     @classmethod
     def INPUT_TYPES(cls):
@@ -87,27 +163,7 @@ class CineSpatialWorkerHealth:
     OUTPUT_NODE = True
 
     def inspect(self):
-        models = {
-            "bandit": _find_model(("bandit", "checkpoint-multi")),
-            "whisper": _find_model(("whisper",)),
-            "talknet": _find_model(("talknet", "pretrain_talk")),
-            "beats": _find_model(("beats_iter", "beats")),
-            "audiosep": _find_model(("audiosep",)),
-        }
-        report = {
-            "schema_version": SCHEMA_VERSION,
-            "adapter_configured": bool(os.environ.get("CINESPATIAL_ADAPTER_COMMAND", "").strip()),
-            "operation_runners": {
-                "separate_soundtrack": bool(os.environ.get("CINESPATIAL_BANDIT_COMMAND", "").strip()),
-                "transcribe_align_dialogue": bool(os.environ.get("CINESPATIAL_WHISPER_COMMAND", "").strip()),
-                "detect_active_speaker": bool(os.environ.get("CINESPATIAL_TALKNET_COMMAND", "").strip()),
-                "classify_audio_events": bool(os.environ.get("CINESPATIAL_BEATS_COMMAND", "").strip()),
-                "query_separate_event": bool(os.environ.get("CINESPATIAL_AUDIOSEP_COMMAND", "").strip()),
-            },
-            "model_roots": [str(p) for p in _model_roots()],
-            "models": models,
-        }
-        return (json.dumps(report, indent=2),)
+        return (json.dumps(runtime_health_report(), indent=2),)
 
 
 class _AdapterNode:
@@ -119,7 +175,17 @@ class _AdapterNode:
     OPERATION = ""
 
     def execute(self, **kwargs):
+        kwargs = {
+            key: _resolve_worker_input(value)
+            if key.endswith("_path") and isinstance(value, str) else value
+            for key, value in kwargs.items()
+        }
+        output_root, operation_directory = _worker_output_directory(self.OPERATION)
+        kwargs["output_directory"] = str(operation_directory)
         response = _run_adapter(self.OPERATION, kwargs)
+        response = _publish_artifact_references(
+            response, output_root, operation_directory
+        )
         return (json.dumps(response, separators=(",", ":")),)
 
 
@@ -159,6 +225,17 @@ class CineSpatialClassifyAudioEvents(_AdapterNode):
                 "optional": {"candidate_intervals_json": ("STRING", {"multiline": True, "default": "[]"})}}
 
 
+class CineSpatialGroundVisualSources(_AdapterNode):
+    OPERATION = "ground_visual_sources"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "video_path": ("STRING", {"default": ""}),
+            "source_queries_json": ("STRING", {"multiline": True, "default": "[]"}),
+        }}
+
+
 class CineSpatialQuerySeparateEvent(_AdapterNode):
     OPERATION = "query_separate_event"
 
@@ -193,6 +270,7 @@ NODE_CLASS_MAPPINGS = {
     "CineSpatialTranscribeAlignDialogue": CineSpatialTranscribeAlignDialogue,
     "CineSpatialDetectActiveSpeaker": CineSpatialDetectActiveSpeaker,
     "CineSpatialClassifyAudioEvents": CineSpatialClassifyAudioEvents,
+    "CineSpatialGroundVisualSources": CineSpatialGroundVisualSources,
     "CineSpatialQuerySeparateEvent": CineSpatialQuerySeparateEvent,
     "CineSpatialValidateArtifact": CineSpatialValidateArtifact,
 }
