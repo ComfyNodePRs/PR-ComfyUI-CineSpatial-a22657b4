@@ -97,6 +97,13 @@ class CineSpatialWorkerHealth:
         report = {
             "schema_version": SCHEMA_VERSION,
             "adapter_configured": bool(os.environ.get("CINESPATIAL_ADAPTER_COMMAND", "").strip()),
+            "operation_runners": {
+                "separate_soundtrack": bool(os.environ.get("CINESPATIAL_BANDIT_COMMAND", "").strip()),
+                "transcribe_align_dialogue": bool(os.environ.get("CINESPATIAL_WHISPER_COMMAND", "").strip()),
+                "detect_active_speaker": bool(os.environ.get("CINESPATIAL_TALKNET_COMMAND", "").strip()),
+                "classify_audio_events": bool(os.environ.get("CINESPATIAL_BEATS_COMMAND", "").strip()),
+                "query_separate_event": bool(os.environ.get("CINESPATIAL_AUDIOSEP_COMMAND", "").strip()),
+            },
             "model_roots": [str(p) for p in _model_roots()],
             "models": models,
         }
@@ -193,4 +200,3 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     key: key.replace("CineSpatial", "CineSpatial · ") for key in NODE_CLASS_MAPPINGS
 }
-
