@@ -1,0 +1,3 @@
+# Registration and diagnostics intentionally use only Python's standard library.
+# Heavy AI runtimes execute outside ComfyUI through CINESPATIAL_ADAPTER_COMMAND.
+
