@@ -1,7 +1,7 @@
 [project]
 name = "cinespatial"
-version = "0.1.3"
-description = "Headless ComfyUI worker nodes for CineSpatial cinematic 5.1 analysis"
+version = "0.1.4"
+description = "Headless ComfyUI nodes using a fixed loopback cinematic-audio runner service"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

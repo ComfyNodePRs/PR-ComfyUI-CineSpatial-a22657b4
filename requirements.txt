@@ -1,3 +1,2 @@
-# Registration and diagnostics intentionally use only Python's standard library.
-# Heavy AI runtimes execute outside ComfyUI through CINESPATIAL_ADAPTER_COMMAND.
-
+# Registration, diagnostics, and the fixed loopback client use only Python's
+# standard library. Heavy AI runtimes remain outside ComfyUI.

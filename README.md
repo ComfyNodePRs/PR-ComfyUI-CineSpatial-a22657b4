@@ -18,44 +18,31 @@ deterministic renderer live outside this package.
 ## Safety boundary
 
 The package registers without installing heavyweight or mutually incompatible
-research dependencies into ComfyUI. Model operations call an isolated runner
-configured through `CINESPATIAL_ADAPTER_COMMAND` and fail explicitly when it is
-not configured. They never fabricate output artifacts.
+research dependencies into ComfyUI. Model operations call only the fixed
+loopback endpoint `http://127.0.0.1:8199/v1`; the node package never launches a
+program, evaluates code, reads an environment-selected command, or accepts a
+caller-selected service address. Missing services or invalid artifacts fail
+explicitly.
 
-The health node searches these existing model roots without moving files:
-
-1. `ComfyUI/models/cinespatial`
-2. `ComfyUI/models/diffusion_models`
-3. `ComfyUI/models/checkpoints`
-
-Release 0.1.3 exposes authenticated `GET /cinespatial/health`. It reports
-only lightweight adapter, runner, and model readiness; it does not load a model
-or disclose this information through CineSpatial Studio. The orchestrator uses
-the report to avoid treating node registration alone as proof that inference is
-ready.
+Release 0.1.4 exposes authenticated `GET /cinespatial/health`. It asks the
+loopback service for boolean checkpoint and operation readiness; no checkpoint
+path or administrative command is returned. The orchestrator uses this report
+to avoid treating node registration or a matching filename as inference proof.
 
 ## Isolated runtime configuration
 
-Run `adapter.py` in a small Python environment outside ComfyUI and configure
-the node pack to call it:
+Install the separate `cinespatial` core/runner package beside the worker and
+start its administrator-owned loopback gateway:
 
 ```text
-CINESPATIAL_ADAPTER_COMMAND=python /path/to/ComfyUI-CineSpatial/adapter.py
-COMFYUI_ROOT=/path/to/ComfyUI
+cinespatial-runner --config /opt/cinespatial/runner.json
 ```
 
-The dispatcher then calls one separately managed runner per model:
+The gateway configuration contains fixed absolute argv arrays, model roots,
+and allowed ComfyUI input/output roots. It binds to loopback only and rejects
+arbitrary paths. Each heavyweight model keeps its own Python environment.
 
-```text
-CINESPATIAL_BANDIT_COMMAND=...    # required for soundtrack separation
-CINESPATIAL_WHISPER_COMMAND=...   # required for dialogue timing
-CINESPATIAL_TALKNET_COMMAND=...   # required for active-speaker evidence
-CINESPATIAL_BEATS_COMMAND=...     # required for effects classification
-CINESPATIAL_VISUAL_COMMAND=...    # required for structured Grounding-DINO/SAM tracks
-CINESPATIAL_AUDIOSEP_COMMAND=...  # optional; disabled unless evaluated
-```
-
-Every runner receives `--request <json> --response <json>`, must return a
+Each configured backend receives `--request <json> --response <json>`, must return a
 CineSpatial `0.1` response, and runs in its own dependency environment. The
 request contains an operation-scoped `output_directory`. Responses must list
 the exact required artifact roles for that operation. Every file is confined to
@@ -63,6 +50,10 @@ that directory, checked for non-zero length, and SHA-256 verified. The node then
 replaces absolute paths with downloadable ComfyUI output references. Missing
 commands, roles, files, or mismatched hashes fail explicitly; model success is
 never inferred from registration or a filename.
+
+The gateway distinguishes checkpoint missing/invalid, backend absent, and an
+operation that is actually ready. README files, notebooks, source files, IDE
+metadata, and undersized files never count as model checkpoints.
 
 Required artifact roles:
 

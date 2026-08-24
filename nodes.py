@@ -1,79 +1,55 @@
 """Dependency-light CineSpatial node contracts.
 
-Heavy model execution is delegated to a separately configured adapter command.
-This prevents Bandit, TalkNet, BEATs, Whisper and AudioSep dependency sets from
-contaminating ComfyUI's Python environment.
+Heavy model execution is delegated to the fixed loopback CineSpatial runner
+service. The Registry package never launches programs or accepts a caller-
+supplied execution target.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 from pathlib import Path
-import shlex
-import subprocess
 import tempfile
 import uuid
 from typing import Any
+from urllib import error, request
 
 
 SCHEMA_VERSION = "0.1"
 CHANNEL_ORDER = ["FL", "FR", "FC", "LFE", "SL", "SR"]
+RUNNER_ORIGIN = "http://127.0.0.1:8199"
+RUNNER_API = f"{RUNNER_ORIGIN}/v1"
+RUNNER_TIMEOUT_SECONDS = 3600
 
 
-def _comfy_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
-
-def _model_roots() -> list[Path]:
-    root = _comfy_root() / "models"
-    return [root / "cinespatial", root / "diffusion_models", root / "checkpoints"]
-
-
-def _find_model(patterns: tuple[str, ...]) -> str:
-    for root in _model_roots():
-        if not root.exists():
-            continue
-        for path in root.rglob("*"):
-            if path.is_file() and any(p in path.name.lower() for p in patterns):
-                return str(path)
-    return ""
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _runner_json(path: str, payload: dict[str, Any] | None = None, *, timeout: int = 5) -> dict[str, Any]:
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    call = request.Request(
+        f"{RUNNER_API}/{path.lstrip('/')}", data=body,
+        method="GET" if body is None else "POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with request.urlopen(call, timeout=timeout) as response:
+            value = json.loads(response.read().decode("utf-8"))
+    except (error.URLError, TimeoutError, json.JSONDecodeError) as failure:
+        raise RuntimeError("CineSpatial runner service is unavailable or invalid") from failure
+    if not isinstance(value, dict):
+        raise RuntimeError("CineSpatial runner service returned a non-object response")
+    return value
 
 
 def _run_adapter(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-    command = os.environ.get("CINESPATIAL_ADAPTER_COMMAND", "").strip()
-    if not command:
-        raise RuntimeError(
-            "CINESPATIAL_ADAPTER_COMMAND is not configured. The CineSpatial "
-            "node is registered, but its isolated model runtime is unavailable."
-        )
-    with tempfile.TemporaryDirectory(prefix="cinespatial-comfy-") as tmp:
-        request_path = Path(tmp) / "request.json"
-        response_path = Path(tmp) / "response.json"
-        request_path.write_text(
-            json.dumps({"schema_version": SCHEMA_VERSION, "operation": operation, "payload": payload}),
-            encoding="utf-8",
-        )
-        args = shlex.split(command) + ["--request", str(request_path), "--response", str(response_path)]
-        result = subprocess.run(args, shell=False, capture_output=True, text=True, timeout=3600)
-        if result.returncode != 0:
-            message = (result.stderr or result.stdout or "adapter failed").strip()
-            raise RuntimeError(f"CineSpatial adapter failed for {operation}: {message[-2000:]}")
-        if not response_path.is_file():
-            raise RuntimeError("CineSpatial adapter did not create its declared response artifact")
-        response = json.loads(response_path.read_text(encoding="utf-8"))
-        if response.get("schema_version") != SCHEMA_VERSION:
-            raise RuntimeError("CineSpatial adapter returned an unsupported schema version")
-        return response
+    response = _runner_json(
+        f"operations/{operation}",
+        {"schema_version": SCHEMA_VERSION, "operation": operation, "payload": payload},
+        timeout=RUNNER_TIMEOUT_SECONDS,
+    )
+    if response.get("schema_version") != SCHEMA_VERSION:
+        raise RuntimeError("CineSpatial runner returned an unsupported schema version")
+    if response.get("operation") != operation:
+        raise RuntimeError("CineSpatial runner returned an operation mismatch")
+    return response
 
 
 def _worker_output_directory(operation: str) -> tuple[Path, Path]:
@@ -127,28 +103,32 @@ def _resolve_worker_input(value: str) -> str:
 
 def runtime_health_report() -> dict[str, Any]:
     """Return lightweight runner/model readiness without loading any model."""
-    models = {
-        "bandit": _find_model(("bandit", "checkpoint-multi")),
-        "whisper": _find_model(("whisper", "large-v3-turbo")),
-        "talknet": _find_model(("talknet", "pretrain_talk")),
-        "beats": _find_model(("beats_iter", "beats")),
-        "audiosep": _find_model(("audiosep",)),
-        "grounding_dino": _find_model(("groundingdino", "grounding-dino")),
-        "sam": _find_model(("sam2.1", "sam2", "hiera_small")),
+    operations = {
+        "separate_soundtrack", "transcribe_align_dialogue", "detect_active_speaker",
+        "classify_audio_events", "ground_visual_sources", "query_separate_event",
     }
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "adapter_configured": bool(os.environ.get("CINESPATIAL_ADAPTER_COMMAND", "").strip()),
-        "operation_runners": {
-            "separate_soundtrack": bool(os.environ.get("CINESPATIAL_BANDIT_COMMAND", "").strip()),
-            "transcribe_align_dialogue": bool(os.environ.get("CINESPATIAL_WHISPER_COMMAND", "").strip()),
-            "detect_active_speaker": bool(os.environ.get("CINESPATIAL_TALKNET_COMMAND", "").strip()),
-            "classify_audio_events": bool(os.environ.get("CINESPATIAL_BEATS_COMMAND", "").strip()),
-            "ground_visual_sources": bool(os.environ.get("CINESPATIAL_VISUAL_COMMAND", "").strip()),
-            "query_separate_event": bool(os.environ.get("CINESPATIAL_AUDIOSEP_COMMAND", "").strip()),
-        },
-        "models": models,
-    }
+    models = {"bandit", "whisper", "talknet", "beats", "audiosep", "grounding_dino", "sam"}
+    try:
+        remote = _runner_json("health", timeout=3)
+        if remote.get("schema_version") != SCHEMA_VERSION:
+            raise RuntimeError("runner health schema mismatch")
+        remote_operations = remote.get("operation_runners", {})
+        remote_models = remote.get("models", {})
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "adapter_configured": bool(remote.get("service_ready")),
+            "operation_runners": {
+                name: remote_operations.get(name) is True for name in sorted(operations)
+            },
+            "models": {name: remote_models.get(name) is True for name in sorted(models)},
+        }
+    except RuntimeError:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "adapter_configured": False,
+            "operation_runners": {name: False for name in sorted(operations)},
+            "models": {name: False for name in sorted(models)},
+        }
 
 
 class CineSpatialWorkerHealth:
